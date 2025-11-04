@@ -1,9 +1,7 @@
 use axum::{
-    Json, Router,
-    http::HeaderValue,
-    response::{Html, IntoResponse},
+    Json, Router, extract::State, http::HeaderValue, response::{Html, IntoResponse}
 };
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex};
 use tokio::net::TcpListener;
 
 use crate::sysgetter::{SystemInfo, get_system_info_by_lines_unlocked};
@@ -17,11 +15,23 @@ const HELIOS_JS: &str = include_str!("../assets/scriptlet.js");
 const HELIOS_CSS: &str = include_str!("../assets/style.css");
 const HELIOS_HTML: &str = include_str!("../assets/index.html");
 
-static FIRST_TIME_DATA: OnceLock<SystemInfo> = OnceLock::new();
+// Date is outdated if older than an hour
+const OUTDATED_DIFF: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+const TICK_DIFF: std::time::Duration = std::time::Duration::from_secs(30); // Every 30 seconds we should update the data
 
 #[tokio::main]
 async fn main() {
     let port_at = std::env::var("PORT").unwrap_or_else(|_| "7889".to_string());
+
+    let first_time_data = get_system_info_by_lines_unlocked();
+    let time_now = std::time::Instant::now();
+    let preload_state = StateRuntime {
+        first_time_data: Arc::new(Mutex::new(first_time_data.clone())),
+        last_tick: time_now,
+
+        api_cached: Arc::new(Mutex::new(first_time_data)),
+        api_last_tick: time_now,
+    };
 
     let app: Router = Router::new()
         .route("/", axum::routing::get(root))
@@ -37,7 +47,8 @@ async fn main() {
         .route("/assets/scriptlet.js", axum::routing::get(helios_js))
         .route("/assets/style.css", axum::routing::get(helios_css))
         .route("/__heartbeat__", axum::routing::get(status))
-        .route("/s", axum::routing::get(update_status));
+        .route("/s", axum::routing::get(update_status))
+        .with_state(preload_state);
 
     // run it
     let listener = TcpListener::bind(format!("127.0.0.1:{port_at}"))
@@ -47,10 +58,28 @@ async fn main() {
     axum::serve(listener, app).await.unwrap()
 }
 
-async fn root() -> impl IntoResponse {
-    // get the first time data if it exists
-    let first_time_data = FIRST_TIME_DATA.get_or_init(get_system_info_by_lines_unlocked);
+#[derive(Clone)]
+struct StateRuntime {
+    first_time_data: Arc<Mutex<SystemInfo>>,
+    last_tick: std::time::Instant,
 
+    // For API calls
+    api_cached: Arc<Mutex<SystemInfo>>,
+    api_last_tick: std::time::Instant,
+}
+
+async fn root(State(mut state): State<StateRuntime>) -> impl IntoResponse {
+    // Check if we need to refresh the first time data
+    {
+        let mut first_time_data = state.first_time_data.lock().unwrap();
+        if state.last_tick.elapsed() > OUTDATED_DIFF {
+            eprintln!("Refreshing system info data for first time HTML...");
+            first_time_data.refresh();
+            state.last_tick = std::time::Instant::now();
+        }
+    }
+
+    let first_time_data = state.first_time_data.lock().unwrap().clone();
     Html(HELIOS_HTML.replace("{{first_time_html}}", &first_time_data.as_html_info()))
 }
 
@@ -121,8 +150,18 @@ async fn status() -> impl IntoResponse {
     }))
 }
 
-async fn update_status() -> impl IntoResponse {
-    let system_info = get_system_info_by_lines_unlocked();
+async fn update_status(State(mut state): State<StateRuntime>) -> impl IntoResponse {
+    // Check if we need to refresh the API data
+    let result = {
+        let mut api_cached = state.api_cached.lock().unwrap();
+        if state.api_last_tick.elapsed() > TICK_DIFF {
+            eprintln!("Refreshing system info data for API...");
+            api_cached.refresh();
+            state.api_last_tick = std::time::Instant::now();
+        }
 
-    Json(system_info)
+        api_cached.clone()
+    };
+
+    Json(result)
 }

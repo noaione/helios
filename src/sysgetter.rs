@@ -107,6 +107,11 @@ impl SystemInfo {
 
         html
     }
+
+    pub fn refresh(&mut self) {
+        let updated_info = get_system_info_by_lines_unlocked();
+        self.lines = updated_info.lines;
+    }
 }
 
 /// Not a future, but a function that retrieves system information.
